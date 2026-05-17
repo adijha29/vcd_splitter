@@ -1,0 +1,45 @@
+# ==========================================
+# Compiled Binaries & Executables
+# ==========================================
+# Block the specific tool executable
+vcd_splitter
+vcd_splitter.exe
+
+# Block generic executables across platforms
+*.exe
+*.out
+*.app
+*.bin
+
+# ==========================================
+# Intermediate Build Artifacts
+# ==========================================
+# Object files and library files
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+
+# ==========================================
+# Simulation Outputs (Optional Protection)
+# ==========================================
+# Prevent accidentally re-uploading massive split chunks
+# Comment these out if you actually want to track specific test VCDs
+*_[0-9]*.vcd
+*_[0-9][0-9]*.vcd
+
+# ==========================================
+# System & Editor Overheads
+# ==========================================
+# OS specific files
+.DS_Store
+Thumbs.db
+
+# IDE/Editor configurations (VS Code, Cursor, CLion, etc.)
+.vscode/
+.idea/
+*.swp
+*~
