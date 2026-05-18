@@ -6,6 +6,11 @@
 #include <memory>
 #include <filesystem>
 #include <fcntl.h>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <atomic>
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <unistd.h>
@@ -81,8 +86,7 @@ public:
 };
 
 // ============================================================================
-// Class: VcdChunkWriter
-// Responsibility: Handles files, 1MB cushion pre-allocations, and truncations.
+// Class: VcdChunkWriter (Asynchronous Background Engine)
 // ============================================================================
 class VcdChunkWriter {
 private:
@@ -91,61 +95,66 @@ private:
     std::string current_filename;
     int chunk_index;
     size_t current_file_size;
-    size_t expected_chunk_size;
     std::unique_ptr<char[]> internal_buffer;
     
-    const size_t BUFFER_SIZE = 1024 * 1024;       // 1 MB standard internal cache
-    const size_t PADDING_1MB = 1024 * 1024;       // 1 MB safety padding overflow cushion
+    // Thread-safe Work Queue Structures
+    std::queue<std::string> write_queue;
+    std::mutex queue_mutex;
+    std::condition_variable queue_cv;
+    std::thread worker_thread;
+    std::atomic<bool> producer_finished{false};
+    
+    const size_t BUFFER_SIZE = 16 * 1024 * 1024; // 16 MB chunk output cash
 
-    void preallocate_space(const std::string& filename, size_t bytes) {
-        #if defined(__linux__)
-        // Create file handle with raw Linux syscalls to pre-block drive arrays
-        int fd = open(filename.c_str(), O_WRONLY | O_CREAT, 0644);
-        if (fd != -1) {
-            posix_fallocate(fd, 0, bytes + PADDING_1MB);
-            close(fd);
-        }
-        #endif
-    }
+    // Background Thread Loop: Consumes data from queue and streams to network
+    void async_writer_loop() {
+        while (true) {
+            std::string line_to_write;
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex);
+                queue_cv.wait(lock, [this]() { 
+                    return !write_queue.empty() || producer_finished; 
+                });
 
-    void truncate_to_actual_size() {
-        #if defined(__linux__)
-        // Shrink away unused trailing padding spaces instantly
-        int fd = open(current_filename.c_str(), O_WRONLY);
-        if (fd != -1) {
-            ftruncate(fd, current_file_size);
-            close(fd);
+                if (write_queue.empty() && producer_finished) {
+                    break; // Job complete, exit thread clean
+                }
+
+                line_to_write = std::move(write_queue.front());
+                write_queue.pop();
+            }
+
+            // Execute the raw I/O transfer outside of the lock
+            current_stream << line_to_write << "\n";
+            current_file_size += line_to_write.length() + 1;
         }
-        #endif
     }
 
 public:
-    VcdChunkWriter(std::string file_prefix, size_t target_size) 
-        : prefix(std::move(file_prefix)), chunk_index(0), current_file_size(0), expected_chunk_size(target_size) {
+    VcdChunkWriter(std::string file_prefix) 
+        : prefix(std::move(file_prefix)), chunk_index(0), current_file_size(0) {
         internal_buffer = std::make_unique<char[]>(BUFFER_SIZE);
     }
 
     ~VcdChunkWriter() { close_current(); }
 
     void open_next_chunk(const VcdHeader& header, const StateManager& state, unsigned long long current_timestamp) {
-        close_current(); // Closes & truncates previous file container
+        close_current(); // Shuts down old threads and finishes old files cleanly
+        
         chunk_index++;
         current_file_size = 0;
+        producer_finished = false;
 
         current_filename = prefix + "_" + std::to_string(chunk_index) + ".vcd";
         
-        if (expected_chunk_size > 0) {
-            preallocate_space(current_filename, expected_chunk_size);
-        }
-
-        // Open in Append mode so we write directly into our preallocated physical sectors
-        current_stream.open(current_filename, std::ios::binary | std::ios::app);
+        current_stream.open(current_filename, std::ios::binary | std::ios::out);
         if (!current_stream.is_open()) {
             std::cerr << "CRITICAL ERROR: Failed to create chunk file: " << current_filename << "\n";
             exit(1);
         }
         current_stream.rdbuf()->pubsetbuf(internal_buffer.get(), BUFFER_SIZE);
 
+        // Synchronously initialize structural boundaries before spinning up worker
         current_file_size += header.write(current_stream);
 
         std::string time_str = "#" + std::to_string(current_timestamp) + "\n";
@@ -156,19 +165,31 @@ public:
 
         current_stream << "$end\n";
         current_file_size += 5;
+
+        // Spin up the dedicated asynchronous background I/O core
+        worker_thread = std::thread(&VcdChunkWriter::async_writer_loop, this);
     }
 
-    inline void write(const std::string& line) {
-        current_stream << line << "\n";
-        current_file_size += line.length() + 1;
+    // Producer passes strings safely into the queue array
+    inline void write_async(std::string line) {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            write_queue.push(std::move(line));
+        }
+        queue_cv.notify_one();
     }
 
     void close_current() { 
+        if (worker_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                producer_finished = true;
+            }
+            queue_cv.notify_one();
+            worker_thread.join(); // Wait for the network card to completely clear remaining items
+        }
         if (current_stream.is_open()) {
             current_stream.close();
-            if (expected_chunk_size > 0) {
-                truncate_to_actual_size();
-            }
         } 
     }
     
@@ -177,7 +198,7 @@ public:
 };
 
 // ============================================================================
-// Class: VcdSplitEngine (Unified Execution Orchestrator)
+// Class: VcdSplitEngine (Unified Orchestrator)
 // ============================================================================
 class VcdSplitEngine {
 public:
@@ -195,7 +216,7 @@ private:
 
 public:
     VcdSplitEngine(std::string input, std::string out_prefix, SplitMode sm, unsigned long long val)
-        : input_path(std::move(input)), mode(sm), time_interval(0), size_threshold_bytes(0), writer(std::move(out_prefix), (sm == SplitMode::SIZE ? static_cast<size_t>(val) : 0)) {
+        : input_path(std::move(input)), mode(sm), time_interval(0), size_threshold_bytes(0), writer(std::move(out_prefix)) {
         if (mode == SplitMode::TIME) {
             time_interval = val;
         } else {
@@ -219,7 +240,7 @@ public:
             return;
         }
 
-        std::cout << "[2/2] Streaming core body segments and deploying slices..." << std::endl;
+        std::cout << "[2/2] Running dual-buffered asynchronous multi-threaded parsing..." << std::endl;
         
         std::string line;
         unsigned long long current_time = 0;
@@ -250,7 +271,7 @@ public:
             state.process_line(line);
 
             if (!is_first_chunk) {
-                writer.write(line);
+                writer.write_async(std::move(line)); // Pass string without stalling the main loop
             }
         }
         writer.close_current();
@@ -259,22 +280,11 @@ public:
 };
 
 // ============================================================================
-// Program Entrypoint & Command Router
+// Program Entrypoint
 // ============================================================================
 int main(int argc, char* argv[]) {
     if (argc < 5) {
-        std::cerr << "===================================================================\n"
-                  << "               Ultra-Fast VCD Multi-Mode Split Engine              \n"
-                  << "===================================================================\n\n"
-                  << "Usage: " << argv[0] << " <input_file.vcd> <output_prefix> <mode_flag> <value>\n\n"
-                  << "Available Mode Flags:\n"
-                  << "  -t : Split by Simulation Time Step Interval (e.g., 500000)\n"
-                  << "  -s : Split by Target Chunk File Size in Megabytes (e.g., 50)\n"
-                  << "  -n : Split into a Dedicated Total Number of Files  (e.g., 12)\n\n"
-                  << "Examples:\n"
-                  << "  " << argv[0] << " hardware_sim.vcd split_out -t 250000\n"
-                  << "  " << argv[0] << " hardware_sim.vcd split_out -s 100\n"
-                  << "  " << argv[0] << " hardware_sim.vcd split_out -n 10\n";
+        std::cerr << "Usage: " << argv[0] << " <input_file.vcd> <output_prefix> <mode_flag> <value>\n";
         return 1;
     }
 
@@ -293,26 +303,20 @@ int main(int argc, char* argv[]) {
         } 
         else if (mode_flag == "-s") {
             run_mode = VcdSplitEngine::SplitMode::SIZE;
-            final_val = std::stoull(val_arg) * 1024 * 1024; // MB to Bytes
+            final_val = std::stoull(val_arg) * 1024 * 1024;
         } 
         else if (mode_flag == "-n") {
             run_mode = VcdSplitEngine::SplitMode::SIZE;
             size_t requested_file_count = std::stoul(val_arg);
-            if (requested_file_count == 0) {
-                std::cerr << "Error: File target parameter must be greater than zero.\n";
-                return 1;
-            }
+            if (requested_file_count == 0) return 1;
             
-            // Microsecond kernel call to access filesystem block parameters instantly
             size_t total_bytes = fs::file_size(input_file);
             final_val = total_bytes / requested_file_count;
         } 
         else {
-            std::cerr << "Error: Unknown parameters specified. Select '-t', '-s', or '-n'.\n";
             return 1;
         }
     } catch (const std::exception& e) {
-        std::cerr << "Input Evaluation Error: " << e.what() << "\nCheck parameter bounds.\n";
         return 1;
     }
 
