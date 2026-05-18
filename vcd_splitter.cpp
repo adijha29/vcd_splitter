@@ -18,10 +18,6 @@
 
 namespace fs = std::filesystem;
 
-// ============================================================================
-// Class: VcdHeader
-// Responsibility: Caches global simulation metadata and signal definitions.
-// ============================================================================
 class VcdHeader {
 private:
     std::vector<std::string> lines;
@@ -48,10 +44,6 @@ public:
     }
 };
 
-// ============================================================================
-// Class: StateManager
-// Responsibility: Tracks the real-time value changes of design signals.
-// ============================================================================
 class StateManager {
 private:
     std::unordered_map<std::string, std::string> signal_map;
@@ -86,7 +78,7 @@ public:
 };
 
 // ============================================================================
-// Class: VcdChunkWriter (Asynchronous Background Engine)
+// Class: VcdChunkWriter (With Memory Safety Bounded Queue)
 // ============================================================================
 class VcdChunkWriter {
 private:
@@ -100,31 +92,34 @@ private:
     // Thread-safe Work Queue Structures
     std::queue<std::string> write_queue;
     std::mutex queue_mutex;
-    std::condition_variable queue_cv;
+    std::condition_variable cv_not_empty;
+    std::condition_variable cv_not_full;  // New safety valve condition variable
     std::thread worker_thread;
     std::atomic<bool> producer_finished{false};
     
-    const size_t BUFFER_SIZE = 16 * 1024 * 1024; // 16 MB chunk output cash
+    const size_t BUFFER_SIZE = 16 * 1024 * 1024; // 16 MB internal chunk caching
+    const size_t MAX_QUEUE_SIZE = 100000;         // RAM Limit: Holds a maximum of 100,000 text lines
 
-    // Background Thread Loop: Consumes data from queue and streams to network
     void async_writer_loop() {
         while (true) {
             std::string line_to_write;
             {
                 std::unique_lock<std::mutex> lock(queue_mutex);
-                queue_cv.wait(lock, [this]() { 
+                cv_not_empty.wait(lock, [this]() { 
                     return !write_queue.empty() || producer_finished; 
                 });
 
                 if (write_queue.empty() && producer_finished) {
-                    break; // Job complete, exit thread clean
+                    break; 
                 }
 
                 line_to_write = std::move(write_queue.front());
                 write_queue.pop();
             }
 
-            // Execute the raw I/O transfer outside of the lock
+            // Signal the waiting producer thread that space has opened up in RAM
+            cv_not_full.notify_one();
+
             current_stream << line_to_write << "\n";
             current_file_size += line_to_write.length() + 1;
         }
@@ -139,7 +134,7 @@ public:
     ~VcdChunkWriter() { close_current(); }
 
     void open_next_chunk(const VcdHeader& header, const StateManager& state, unsigned long long current_timestamp) {
-        close_current(); // Shuts down old threads and finishes old files cleanly
+        close_current(); 
         
         chunk_index++;
         current_file_size = 0;
@@ -154,7 +149,6 @@ public:
         }
         current_stream.rdbuf()->pubsetbuf(internal_buffer.get(), BUFFER_SIZE);
 
-        // Synchronously initialize structural boundaries before spinning up worker
         current_file_size += header.write(current_stream);
 
         std::string time_str = "#" + std::to_string(current_timestamp) + "\n";
@@ -166,17 +160,21 @@ public:
         current_stream << "$end\n";
         current_file_size += 5;
 
-        // Spin up the dedicated asynchronous background I/O core
         worker_thread = std::thread(&VcdChunkWriter::async_writer_loop, this);
     }
 
-    // Producer passes strings safely into the queue array
+    // Producer passes strings safely into the queue array with a safety ceiling check
     inline void write_async(std::string line) {
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex);
-            write_queue.push(std::move(line));
-        }
-        queue_cv.notify_one();
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        
+        // RAM Protection: If the background network writer is falling behind,
+        // freeze the reader loop right here until the queue empties out below the ceiling.
+        cv_not_full.wait(lock, [this]() { 
+            return write_queue.size() < MAX_QUEUE_SIZE; 
+        });
+
+        write_queue.push(std::move(line));
+        cv_not_empty.notify_one();
     }
 
     void close_current() { 
@@ -185,8 +183,8 @@ public:
                 std::lock_guard<std::mutex> lock(queue_mutex);
                 producer_finished = true;
             }
-            queue_cv.notify_one();
-            worker_thread.join(); // Wait for the network card to completely clear remaining items
+            cv_not_empty.notify_one();
+            worker_thread.join(); 
         }
         if (current_stream.is_open()) {
             current_stream.close();
@@ -197,9 +195,6 @@ public:
     int get_chunk_count() const { return chunk_index; }
 };
 
-// ============================================================================
-// Class: VcdSplitEngine (Unified Orchestrator)
-// ============================================================================
 class VcdSplitEngine {
 public:
     enum class SplitMode { TIME, SIZE };
@@ -240,7 +235,7 @@ public:
             return;
         }
 
-        std::cout << "[2/2] Running dual-buffered asynchronous multi-threaded parsing..." << std::endl;
+        std::cout << "[2/2] Running memory-safe dual-buffered asynchronous multi-threaded parsing..." << std::endl;
         
         std::string line;
         unsigned long long current_time = 0;
@@ -271,7 +266,7 @@ public:
             state.process_line(line);
 
             if (!is_first_chunk) {
-                writer.write_async(std::move(line)); // Pass string without stalling the main loop
+                writer.write_async(std::move(line)); 
             }
         }
         writer.close_current();
@@ -279,9 +274,6 @@ public:
     }
 };
 
-// ============================================================================
-// Program Entrypoint
-// ============================================================================
 int main(int argc, char* argv[]) {
     if (argc < 5) {
         std::cerr << "Usage: " << argv[0] << " <input_file.vcd> <output_prefix> <mode_flag> <value>\n";
